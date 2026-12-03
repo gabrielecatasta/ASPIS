@@ -21,8 +21,9 @@ using namespace llvm;
 */
 #define LOG_COMPILED_FUNCS 1
 
+// Result of safeDereferenceabilityAnalysis for a pointer value
 enum class PtrKind {
-  Bottom,
+  Bottom, // not reached by the analysis: treated as a host pointer
   Host,
   Device,
   Unknown
@@ -86,7 +87,7 @@ class EDDI : public PassInfoMixin<EDDI> {
         bool raisePointsTo(Value *V, PtrKind K);
         bool raiseContains(Value *O, PtrKind K);
         PtrKind classify(Value *V);
-        void seedSafeDereferenceabilityAnalysis(Function *Fn);
+        void raiseParam(Function *F, unsigned I, bool Contents);
         void safeDereferenceabilityAnalysis(Module &Md);
         void fixFuncValsPassedByReference(Instruction &I, IRBuilder<> &B);
         int transformCallBaseInst(CallBase *CInstr, IRBuilder<> &B, BasicBlock &ErrBB) ;
@@ -94,10 +95,13 @@ class EDDI : public PassInfoMixin<EDDI> {
         Function *getFunctionFromDuplicate(Function *Fn);
         void duplicateGlobals (Module &Md);
         bool isAllocaForExceptionHandling(AllocaInst &I);
+        int handleCuspisCall(CallBase *CInstr, BasicBlock &ErrBB);
+        int overallocateCudamalloc(CallBase *CInstr, BasicBlock &ErrBB);
+        int applyRMT(CallBase *StubCall, BasicBlock &ErrBB);
         int duplicateInstruction (Instruction &I, BasicBlock &ErrBB);
         bool isValueDuplicated(Instruction &V);
         Function *duplicateFnArgs(Function &Fn, Module &Md);
-        void emitShadowPointer(CallBase *CInstr);
+        void emitShadowPointer(CallBase *CInstr, Value *Size);
         int rewriteCuspisMemcpyToDevice(CallBase *CInstr);
         int rewriteCuspisMemcpyToHost(CallBase *CInstr);
         void CreateErrBB(Module &Md, Function &Fn, BasicBlock *ErrBB);

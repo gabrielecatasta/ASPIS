@@ -12,6 +12,8 @@
 #include <fstream>
 #include <iostream>
 #include <llvm-21/llvm/ADT/StringRef.h>
+#include <llvm-21/llvm/IR/BasicBlock.h>
+#include <llvm-21/llvm/Support/CommandLine.h>
 #include "llvm/IR/DebugInfoMetadata.h"
 #include "llvm/Support/Debug.h"
 
@@ -37,6 +39,15 @@ static cl::opt<bool, true> ProfilingFuncCalls("enable-profiling", cl::desc("Enab
 
 bool CudaModeEnabled;
 static cl::opt<bool, true> CudaMode("cuda-mode", cl::desc("Enable CUDA-aware host/device dereferenceability analysis"), cl::location(CudaModeEnabled), cl::init(false));
+
+CudaRedundancy CudaRedundancyPolicy;
+static cl::opt<CudaRedundancy, true> CudaRedundancyOpt(
+  "cuda-redundancy", cl::desc("Redundancy policy for CUDA programs that do not use CUSPIS"),
+  cl::values(clEnumValN(CudaRedundancy::Kernel, "kernel", "Launch each kernel NUM_REPLICAS times"),
+              clEnumValN(CudaRedundancy::Blocks, "blocks", "Multiply the grid size"),
+              clEnumValN(CudaRedundancy::Threads, "threads", "Multiply the block size"),
+              clEnumValN(CudaRedundancy::None, "none", "No kernel-level redundancy")),
+  cl::location(CudaRedundancyPolicy), cl::init(CudaRedundancy::None));
 
 bool moduleUsesCuda (Module &Md) {
   static const char *Markers[] = {
@@ -113,8 +124,25 @@ void persistCompiledFunctions(std::set<Function*> &CompiledFuncs, const char* fi
   file.close();
 }
 
+static bool wrapsReplicableCudaApi(Function &Fn) {
+  for (BasicBlock &BB : Fn) {
+    for (Instruction &I : BB) {
+      if (isa<CallBase>(&I)) {
+        CallBase *CB = cast<CallBase>(&I);
+        if (Function *Callee = CB->getCalledFunction())
+          if (isReplicableCudaApi(*Callee))
+            return true;
+      }
+    }
+  }
+  return false;
+}
+
 bool isCudaRuntimeFunction(Function &Fn) {
   StringRef Name = Fn.getName();
+  // let the cudaMalloc wrapper be duplicated so cudaMalloc gets called twice
+  if (wrapsReplicableCudaApi(Fn))    // cuda_runtime.h's cudaMalloc<T> helper (wrapper)
+    return false;
   return Name.contains("cuda")         ||
          Name.contains("__cuda")       ||
          Name.starts_with("cudart")    ||
@@ -125,6 +153,26 @@ bool isCudaRuntimeFunction(Function &Fn) {
 bool isCuspisFunction(Function &Fn) {
   StringRef Name = Fn.getName();
   return Name.starts_with("_ZN6CUSPIS") || Name.starts_with("_ZNK6CUSPIS");
+}
+
+bool isReplicableCudaApi(Function &Fn) {
+  StringRef Base = Fn.getName();
+  return Base == "cudaMalloc" || Base == "cudaMemcpy" || Base == "cudaFree";
+}
+
+bool isDeviceAllocator(Function &Fn) {
+  StringRef Name = Fn.getName();
+  return Name == "cudaMalloc" || Name == "cudaMallocPitch" || Name == "cudaMalloc3D" ||
+         Name == "cudaMallocAsync" || Name == "cudaMallocFromPoolAsync" ||
+         Name == "cudaGetSymbolAddress" || Name.contains("cuspisMalloc");
+}
+
+bool isDeviceStub(Function &Fn) {
+  return Fn.getName().contains("__device_stub__");
+}
+
+bool isCudaLaunchConfiguration(Function &Fn) {
+    return Fn.getName() == "__cudaPushCallConfiguration";
 }
 
 bool shouldCompile(Function &Fn, 

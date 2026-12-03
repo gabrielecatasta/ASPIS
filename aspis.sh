@@ -24,6 +24,7 @@ cuda_bin=$(dirname "$(which nvcc 2> /dev/null)" 2> /dev/null)
 gpu_arch="sm_86" # Default architecture
 cuspis_path="$DIR/cuspis/"
 cuda_mode=false
+cuda_redundancy=""
 suffix=""
 build_dir="."
 dup=0 # 0 = eddi,   1 = seddi,  2 = fdsc
@@ -167,6 +168,18 @@ parse_commands() {
 
         --coarse-grained    Enables coarse-grained duplication in EDDI
 
+        --cuda-redundancy=<policy>
+                            RMT for .cu files that do not use CUSPIS (ignored otherwise).
+                            <policy> is one of:
+                            none    (Default) No kernel redundancy.
+                            kernel  Launch every kernel twice.
+                            blocks  Launch twice as many blocks.
+                            threads Launch twice as many threads per block (twice as many
+                                    blocks if a block would exceed 1024 threads).
+                            With blocks and threads, kernels must not guard their global
+                            index (e.g., if (i < N)), otherwise the replica is never
+                            written and the check fails.
+
 EOF
                         exit 0
                         ;;
@@ -199,6 +212,13 @@ EOF
                             parse_state=9; 
                         else 
                             gpu_arch=${opt##"--gpu-arch="}; 
+                        fi;
+                        ;;
+                    --cuda-redundancy*)
+                        if [[ ${#opt} -eq 17 ]]; then
+                            parse_state=10;
+                        else
+                            cuda_redundancy=${opt##"--cuda-redundancy="};
                         fi;
                         ;;
                     --suffix*)
@@ -335,11 +355,28 @@ EOF
                 cuda_bin="$opt"
                 parse_state=0;
                 ;;
-            9)  gpu_arch="$opt";
+            9)  
+                gpu_arch="$opt";
+                parse_state=0;
+                ;;
+            10) 
+                cuda_redundancy="$opt";
                 parse_state=0;
                 ;;
       esac
     done
+
+    if [[ -n "$cuda_redundancy" ]]; then
+        case "$cuda_redundancy" in
+            none|kernel|blocks|threads) ;;
+            *) echo "Invalid --cuda-redundancy value '$cuda_redundancy' (expected none|kernel|blocks|threads)"; exit 1 ;;
+        esac 
+        if [[ $cuda_mode == true ]]; then
+            eddi_options="$eddi_options --cuda-redundancy=$cuda_redundancy"
+        else
+            echo "Warning: --cuda-redundancy ignored, no .cu input files."
+        fi
+    fi
 
     if [[ $verbose == true ]]; then
         echo "Verbose mode ON"

@@ -13,12 +13,14 @@
 using namespace llvm;
 using LinkageMap = std::unordered_map<std::string, std::vector<StringRef>>;
 
+enum class CudaRedundancy { None, Kernel, Blocks, Threads };
 
 extern bool AlternateMemMapEnabled;
 extern std::string DuplicateSecName;
 extern bool DebugEnabled;
 extern bool ProfilingEnabled;
 extern bool CudaModeEnabled;
+extern CudaRedundancy CudaRedundancyPolicy;
 
 // Given a Module MD, it returns true if CUDA is detected
 bool moduleUsesCuda (Module &Md);
@@ -42,6 +44,14 @@ void persistCompiledFunctions(std::set<Function*> &CompiledFuncs, const char* fi
 bool isCudaRuntimeFunction(Function &Fn);
 
 bool isCuspisFunction(Function &Fn);
+
+bool isReplicableCudaApi(Function &Fn);
+
+bool isDeviceAllocator(Function &Fn);
+
+bool isDeviceStub(Function &Fn);
+
+bool isCudaLaunchConfiguration(Function &Fn);
 
 bool shouldCompile(Function &Fn, 
     const std::map<Value*, StringRef> &FuncAnnotations,

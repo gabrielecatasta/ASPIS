@@ -1,6 +1,11 @@
 #ifndef CUSPIS_H
 #define CUSPIS_H
 
+#define CUSPIS_FAIL_STOP 1
+
+extern "C" __attribute__((weak, used))
+const char cuspis_header_marker = 1;
+
 #include <cstdio>
 #include <cstring>
 #include <iostream>
@@ -223,7 +228,11 @@ namespace CUSPIS {
         if (src_dup != src && memcmp(src, src_dup, count) != 0) {
             for (size_t i = 0; i < count; i++) {
                 if (((const char*)src)[i] != ((const char*)src_dup)[i])
+#if !defined(CUSPIS_FAIL_STOP) || (CUSPIS_FAIL_STOP == 1)
                     return DataCorruption_Handler(dst, i);
+#else
+                    return (cudaError_t)-1; // placeholder
+#endif
             }
         }
 
@@ -302,7 +311,11 @@ namespace CUSPIS {
         if (memcmp(dst, dst_dup, count) != 0) {
             for (int i = 0; i < count; i++) {
                 if (((char*)dst)[i] != ((char*)dst_dup)[i])
+#if !defined(CUSPIS_FAIL_STOP) || (CUSPIS_FAIL_STOP == 1)
                     return DataCorruption_Handler(dst, i);
+#else
+                    return (cudaError_t)-1; // placeholder
+#endif
             }
         }
 

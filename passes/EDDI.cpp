@@ -12,6 +12,7 @@
 #include "llvm/ADT/Statistic.h"
 #include <llvm-21/llvm/ADT/StringRef.h>
 #include <llvm-21/llvm/IR/Argument.h>
+#include <llvm-21/llvm/IR/BasicBlock.h>
 #include <llvm-21/llvm/IR/Instruction.h>
 #include <llvm-21/llvm/IR/Operator.h>
 #include <llvm/Analysis/ValueTracking.h>
@@ -42,6 +43,7 @@
 #include <llvm/Support/ModRef.h>
 #include <map>
 #include <queue>
+#include <unordered_map>
 #include <unordered_set>
 
 #include "Utils/Utils.h"
@@ -67,6 +69,7 @@ std::regex ConstructorRegex(R"(.*([\w]+)::\1\((.*?)\))");
 std::set<InvokeInst *> toFixInvokes;
 
 static int globalVarCounter = 0;
+static bool CuspisIncluded = false;
 
 /**
  * @brief Check if the passed store is the one which saves the vtable in the object.
@@ -345,6 +348,11 @@ void EDDI::preprocess(Module &Md) {
   LLVM_DEBUG(dbgs() << "Getting annotations... ");
   getFuncAnnotations(Md, FuncAnnotations);
   LLVM_DEBUG(dbgs() << "[done]\n\n");
+
+  if (Md.getNamedGlobal("cuspis_header_marker")) {
+    CuspisIncluded = true;
+    outs() << "CuspisIncluded: " << CuspisIncluded << "\n";
+  }
 
   // iterate over every function names and store the pointers to duplicate-aware
   // variants of CUSPIS functions
@@ -765,6 +773,10 @@ Value *EDDI::getPtrFinalValue(Value &V) {
 }
 
 bool EDDI::ptrNotDereferenceable(Value &V) {
+  // a pointer that may point to device memory cannot be loaded on the host
+  if (CudaMode && classify(&V) == PtrKind::Device)
+    return true;
+
   if(isa<CallInst>(V) && cast<CallInst>(V).getCalledFunction() != nullptr) {
     auto DemangledName = demangle(cast<CallInst>(V).getCalledFunction()->getName().str());
 
@@ -1109,6 +1121,12 @@ PtrKind EDDI::ptrKindJoin(PtrKind A, PtrKind B) {
   return PtrKind::Unknown;
 }
 
+/**
+ * Records that the value @p V may be a device address.
+ * If this is new, @p V is queued on PointsToWork so the facts derived from it get updated.
+ * 
+ * @return true if the fact is new
+ */
 bool EDDI::raisePointsTo(Value *V, PtrKind K) {
   PtrKind Old = PointsTo[V];
   PtrKind New = ptrKindJoin(Old, K);
@@ -1119,6 +1137,12 @@ bool EDDI::raisePointsTo(Value *V, PtrKind K) {
   return true;
 }
 
+/**
+ * Records that the memory object @p O may hold a device address.
+ * If this is new, @p O is queued on ContainsWork so the facts derived from it get updated.
+ *
+ * @return true if the fact is new
+ */
 bool EDDI::raiseContains(Value *O, PtrKind K) {
   PtrKind Old = Contains[O];
   PtrKind New = ptrKindJoin(Old, K);
@@ -1134,121 +1158,148 @@ PtrKind EDDI::classify(Value *V) {
   return It == PointsTo.end() ? PtrKind::Bottom : It->second;
 }
 
-void EDDI::seedSafeDereferenceabilityAnalysis(Function *Fn) {
-  for (auto &BB : *Fn) {
-    for (Argument &A : Fn->args()) {
-      if (!A.getType()->isPointerTy())
-        continue;
-      if (A.hasByValAttr() || A.hasStructRetAttr())
-        raisePointsTo(&A, PtrKind::Host);
-      else
-        raisePointsTo(&A, PtrKind::Unknown);
-    }
-    for (auto &I : BB) {
-      if (isa<AllocaInst>(I))
-        raisePointsTo(&I, PtrKind::Host);
-      if (isa<StoreInst>(I)) {
-        StoreInst *SInstr = cast<StoreInst>(&I);
-        // guard to protect the scenario in which an address gets explicitly stored into the destination
-        // and later gets dereferenced as a pointer (impossible to know whether it is a stack address or device address)
-        if (!SInstr->getValueOperand()->getType()->isPointerTy())
-          raiseContains(getUnderlyingObject(SInstr->getPointerOperand()), PtrKind::Unknown);
-      }
-      else if (isa<CallBase>(I)) {
-        CallBase *CInstr = cast<CallBase>(&I);
-        Function *Callee = CInstr->getCalledFunction();
-        // construct empty string for indirect calls
-        StringRef Cn = Callee ? Callee->getName() : StringRef();
-        if (Cn.contains("cuspisMalloc") || Cn == "cudaMalloc" || Cn == "cudaMallocPitch" || Cn == "cudaMalloc3D")
-          raiseContains(getUnderlyingObject(CInstr->getArgOperand(0)), PtrKind::Device);                        
-        else if (Cn == "cudaMallocManaged" || Cn == "cudaMallocHost" || Cn == "cudaHostAlloc")
-          raiseContains(getUnderlyingObject(CInstr->getArgOperand(0)), PtrKind::Host);      
-        else if (Cn == "malloc" || Cn == "calloc" || Cn == "realloc" || Cn == "strdup")
-          raisePointsTo(CInstr, PtrKind::Host);
-        // TODO: further extend the unmodeled callee branch by analyzing the callee and checking whether 
-        //       the pointer arguments are written through in the body of the function                                                           
-        else {
-          if (CInstr->getType()->isPointerTy()) // pointer returned by unmodeled call
-            raisePointsTo(CInstr, PtrKind::Unknown);
-          // no model for this callee so assume it may store through any pointer arg
-          // also a fallback for indirect call
-          for (auto &Arg : CInstr->args()) {
-            if (!Arg->getType()->isPointerTy() || isa<ConstantData>(Arg))
-              continue;           
-            raiseContains(getUnderlyingObject(Arg), PtrKind::Unknown);             
-          }
+/**
+ * Maps a pointer to the memory object it refers to, so that different IR values for the
+ * same variable share one key in Contains, LoadsFrom and PassedTo.
+ */
+static Value *baseObject(Value *V) {
+  // getUnderlyingObject() can yield either a LoadInst or an AllocaInst
+  // if the underlying object is a LoadInst, go back to the AllocaInst it loads from
+  // and fetch and return what is stored in the AllocaInst
+  Value *O = getUnderlyingObject(V);
+  if (isa<LoadInst>(O)) {
+    LoadInst *LI = cast<LoadInst>(O);
+    if (isa<AllocaInst>(LI->getPointerOperand())) {
+      AllocaInst *Slot = cast<AllocaInst>(LI->getPointerOperand());
+      for (User *U: Slot->users()) {
+        if (isa<StoreInst>(U)) {
+          StoreInst *SI = cast<StoreInst>(U);
+          if (SI->getPointerOperand() == Slot && isa<Argument>(SI->getValueOperand()))
+            return SI->getValueOperand();
         }
       }
+    }
+  }
+  return O;
+}
+
+/**
+ * Propagates a fact from a call site into the callee: for a call F(..., x, ...)
+ * with x at position @p ArgIdx, parameter @p ArgIdx of F gets the same fact as x.
+ * 
+ * The matching parameters of F_dup get the fact as well: this runs before transformCallBaseInst,
+ * so no call targets F_dup yet, but F_dup is the function EDDI will instrument.
+ *
+ * @param Fn       the called function
+ * @param ArgIdx   position of the argument in the call
+ * @param Contents false: x is a device address                         (raisePointsTo)
+ *                 true:  x points to memory holding a device address   (raiseContains)
+ */
+void EDDI::raiseParam(Function *Fn, unsigned ArgIdx, bool Contents) {
+  if (Fn != nullptr && !Fn->isDeclaration() && ArgIdx < Fn->arg_size()) {
+    // lambda to raise the correct collection depending on whether the argument is a
+    // device address or a pointer to a memory location that holds a device address
+    auto Raise = [&](Argument *Arg) {
+      if (Contents) raiseContains(Arg, PtrKind::Device);
+      else          raisePointsTo(Arg, PtrKind::Device);
+    };
+    // Raise the arg of F
+    Raise(Fn->getArg(ArgIdx));
+
+    // Raise arg and arg_dup of F_dup
+    Function *FnDup = getFunctionDuplicate(Fn);
+    if (FnDup != nullptr && FnDup->arg_size() == 2 * Fn->arg_size()) {
+      unsigned NumOfArgs = Fn->arg_size();
+      Raise(FnDup->getArg(AlternateMemMapEnabled ? 2 * ArgIdx     : ArgIdx));              // arg_dup
+      Raise(FnDup->getArg(AlternateMemMapEnabled ? 2 * ArgIdx + 1 : ArgIdx + NumOfArgs));  // arg
     }
   }
 }
 
 /**
-* Given the module, perform a static analysis of the def-use chains for the values in
-* each function, in order to determine if they point to Host, Device, Unknown, or Bottom memory, and
-* if the object in the pointed memory region is a pointer to Host, Device, Unknown or Bottom memory.
-*
-* If the value points to Host memory, it is safe to dereference.
-*
-* Two maps:
-* - PointsTo[V]: where does the SSA value V point?
-* - Contains[O]: if a pointer is loaded from anywhere within the memory object O, 
-*                where might it point?
-*/
+ * Finds the pointer values that may be device addresses, so that EDDI never loads or stores
+ * through them on the host.
+ * Every pointer not found is treated as a host pointer.
+ *
+ * Two facts are tracked:
+ * - PointsTo[V] = Device: value V is a device address                           (%v = load ptr, ptr %d_x)
+ * - Contains[O] = Device: memory object pointed by O holds a device address     (%d_x = alloca ptr)
+ *
+ * @param Md 
+ */
 void EDDI::safeDereferenceabilityAnalysis(Module &Md) {
-  for (GlobalVariable &GV : Md.globals()) {
-    raisePointsTo(&GV, PtrKind::Host);
-    if (!GV.hasInitializer()) // written outside this module so it is not possible to know what it contain
-      raiseContains(&GV, PtrKind::Unknown);
-  }
+  std::unordered_map<Value *, std::vector<LoadInst *>> LoadsFrom;
+  std::unordered_map<Value *, std::vector<std::pair<CallBase *, unsigned>>> PassedTo;
 
+  // Record for each memory object in the module the loads reading it (LoadsFrom) and
+  // the calls receiving a pointer to it (PassedTo)
   for (Function &Fn : Md) {
-    if(!Fn.isDeclaration())
-      seedSafeDereferenceabilityAnalysis(&Fn);
-  }
-
-  while (!PointsToWork.empty() || !ContainsWork.empty()) {
-    while (!PointsToWork.empty()) {
-      Value *V = PointsToWork.back();
-      PointsToWork.pop_back();
-      if (!V->hasUseList())
-        continue;
-      PtrKind K = PointsTo[V];
-      for (User *U : V->users()) {
-        // LoadInst and AllocaInst skip goes first so UnaryInstruction test doesn't catch them
-        if (isa<AllocaInst, LoadInst>(*U)) // LoadInst handled in the other loop    
-          continue;
-        if (isa<GEPOperator, UnaryInstruction, PHINode, SelectInst>(*U))
-          raisePointsTo(U, K);
-        else if (isa<StoreInst>(U)) {
-          StoreInst *SInstr = cast<StoreInst>(U);
-          // fire only when V is the value operand
-          if (SInstr->getValueOperand() == V)
-            raiseContains(getUnderlyingObject(SInstr->getPointerOperand()), K);
+    if (Fn.isDeclaration())
+      continue;
+    for (BasicBlock &BB : Fn) {
+      for (Instruction &I : BB) {
+        if (isa<LoadInst>(&I)) {
+          LoadInst *LI = cast<LoadInst>(&I);
+          LoadsFrom[baseObject(LI->getPointerOperand())].push_back(LI);
+        }
+        else if (isa<CallBase>(&I)) {
+          CallBase *CB = cast<CallBase>(&I);
+          for (unsigned ArgIdx = 0; ArgIdx < CB->arg_size(); ArgIdx++)
+            if (CB->getArgOperand(ArgIdx)->getType()->isPointerTy())
+              PassedTo[baseObject(CB->getArgOperand(ArgIdx))].push_back({CB, ArgIdx});
+          
+          // Seeding the dereferenceability analysis
+          if (Function *Callee = CB->getCalledFunction())
+            // host address stores a device address 
+            if (isDeviceAllocator(*Callee))
+              raiseContains(baseObject(CB->getArgOperand(0)), PtrKind::Device);
         }
       }
     }
-    while (!ContainsWork.empty()) {
-      Value *O = ContainsWork.back();
-      ContainsWork.pop_back();
-      PtrKind K = Contains[O];
-      std::unordered_set<Value *> Seen;
-      std::vector<Value *> Addrs{O};
+  }
 
-      while (!Addrs.empty()) {
-        Value *A = Addrs.back();
-        Addrs.pop_back();
-        if (!Seen.insert(A).second)
-          continue;
-        if (!A->hasUseList()) 
-          continue;
-        for (User *U : A->users()) {
-          if (isa<GEPOperator, BitCastOperator>(*U))
-            Addrs.push_back(U); // keep following the address arithmetic
-          else if (isa<LoadInst>(U)) {
-            LoadInst *LInstr = cast<LoadInst>(U);
-            if (getUnderlyingObject(LInstr->getPointerOperand()) == O)
-              raisePointsTo(LInstr, K);
+  // Propagate until no new fact appears
+  while (!PointsToWork.empty() || !ContainsWork.empty()) {
+    // DevAddr is a device address
+    while (!PointsToWork.empty()) {
+      Value *DevAddr = PointsToWork.back();
+      PointsToWork.pop_back();
+      for (User *U : DevAddr->users()) {  
+        if (isa<GEPOperator, CastInst, PHINode, SelectInst>(U))
+          raisePointsTo(U, PtrKind::Device);
+        else if (isa<StoreInst>(U)) {
+          StoreInst *SI = cast<StoreInst>(U);
+          if (SI->getValueOperand() == DevAddr)
+            raiseContains(baseObject(SI->getPointerOperand()), PtrKind::Device);
+        }
+        else if (isa<CallBase>(U)) {
+          CallBase *CB = cast<CallBase>(U);
+          for (unsigned ArgIdx = 0; ArgIdx < CB->arg_size(); ArgIdx++)
+            if (CB->getArgOperand(ArgIdx) == DevAddr)
+              raiseParam(CB->getCalledFunction(), ArgIdx, /*Contents=*/false);
+        }
+      }
+    }
+    // Holder is a pointer to a memory object that holds a device address
+    while (!ContainsWork.empty()) {
+      Value *Holder = ContainsWork.back();
+      ContainsWork.pop_back();
+      for (LoadInst *LI : LoadsFrom[Holder])
+        raisePointsTo(LI, PtrKind::Device); 
+      for (auto &[CB, ArgIdx] : PassedTo[Holder])
+        raiseParam(CB->getCalledFunction(), ArgIdx, /*Contents=*/true);
+      // if Holder is an argument of a function we backpropagate the info to the caller
+      if (isa<Argument>(Holder)) {
+        Argument *Arg = cast<Argument>(Holder);
+        // Arg->getParent() is the function that owns the parameter, and ->users() lists
+        // every place that function appears in the module
+        for (User *U : Arg->getParent()->users()) {
+          // keep only the places where the function is called
+          if (isa<CallBase>(U)) {
+            CallBase *CB = cast<CallBase>(U);
+            if (CB->getCalledFunction() == Arg->getParent())
+              // raise the argument of the caller
+              raiseContains(baseObject(CB->getArgOperand(Arg->getArgNo())), PtrKind::Device);
           }
         }
       }
@@ -1306,7 +1357,7 @@ void EDDI::fixFuncValsPassedByReference(
             !deriveFromDeviceReplica(Original, DeviceReplicaSlots) &&
             !deriveFromDeviceReplica(Copy, DeviceReplicaSlots)) {
           PtrKind K = classify(Original);
-          if(!CudaMode || K == PtrKind::Host) {
+          if(!CudaMode || K != PtrKind::Device) {
             Type *OriginalType = Original->getType();
             Instruction *TmpLoad = B.CreateLoad(OriginalType, Original);
             Instruction *TmpStore = B.CreateStore(TmpLoad, Copy);
@@ -1580,6 +1631,164 @@ int EDDI::transformCallBaseInst(CallBase *CInstr, IRBuilder<> &B, BasicBlock &Er
   return res;
 }
 
+static bool useNativeCudaRedundancy() {
+  return !CuspisIncluded && CudaRedundancyPolicy != CudaRedundancy::None;
+}
+
+int EDDI::handleCuspisCall(CallBase *CInstr, BasicBlock &ErrBB) {
+  Function *Callee = CInstr->getCalledFunction();
+  // mark as already handled so EDDI does not duplicate it again
+  DuplicatedInstructionMap.insert(std::pair<Value *, Value *>(CInstr, CInstr));
+  if (Callee->getName().contains("cuspisMalloc"))
+    emitShadowPointer(CInstr, CInstr->getArgOperand(1));
+  if (Callee->getName().contains("cuspisMemcpyToDevice") && CInstr->arg_size() == 3)
+    return rewriteCuspisMemcpyToDevice(CInstr);
+  if (Callee->getName().contains("cuspisMemcpyToHost") && CInstr->arg_size() == 3)
+    return rewriteCuspisMemcpyToHost(CInstr);
+
+  return 0;
+}
+
+static CallBase *findLaunchConfiguration(CallBase *StubCall) {
+  BasicBlock *BB = StubCall->getParent();
+  Instruction *Cur = StubCall->getPrevNode();
+  while (BB) {
+    for (; Cur; Cur = Cur->getPrevNode()) {
+      if (isa<CallBase>(Cur)) {
+        CallBase *CB = cast<CallBase>(Cur);
+        if (CB->getCalledFunction() && isCudaLaunchConfiguration(*CB->getCalledFunction()))
+          return CB;
+      }
+    }
+    // top of the block reached: continue from the precedessor's last instruction
+    BB = BB->getSinglePredecessor();
+    Cur = BB ? &BB->back() : nullptr;
+  }
+  return nullptr;
+}
+
+/**
+ * @brief Gives cudaMalloc the same memory layout as cuspisMalloc
+ * 
+ * @param CInstr the call to the @c cudaMalloc
+ * @return 0, as the original call is kept
+ */
+int EDDI::overallocateCudamalloc(CallBase *CInstr, BasicBlock &ErrBB) {
+  Value *Size = CInstr->getArgOperand(1);
+
+  IRBuilder<> B(CInstr);
+  Value *DoubledSize = B.CreateMul(Size, ConstantInt::get(Size->getType(), 2));
+  CInstr->setArgOperand(1, DoubledSize);
+
+  // the call and the multiplication must not be duplicated
+  DuplicatedInstructionMap.insert({DoubledSize, DoubledSize});
+  DuplicatedInstructionMap.insert({CInstr, CInstr});
+
+  // slot_dup = "slot" + Size
+  emitShadowPointer(CInstr, Size);
+  return 0;
+}
+
+// dim3 {x, y} is passed as one i64: x in the low 32 bits, y in the high 32 bits
+static Value *scaleDimX(IRBuilder<> &B, Value *XY, unsigned Factor) {
+  Value *X = B.CreateTrunc(XY, B.getInt32Ty());
+  Value *Xn = B.CreateMul(X, B.getInt32(Factor));
+  Value *Y  = B.CreateAnd(XY, B.getInt64(0xFFFFFFFF00000000));
+  return B.CreateOr(Y, B.CreateZExt(Xn, B.getInt64Ty()));
+}
+
+// Push arguments: 0 = grid x|y, 1 = grid z, 2 = block x|y, 3 = block z
+static void scaleLaunchConfiguration(CallBase *ConfigCall) {
+  IRBuilder<> B(ConfigCall);
+  Value *GridXY = ConfigCall->getArgOperand(0);
+  Value *BlockXY = ConfigCall->getArgOperand(2);
+
+  // Blocks
+  if (CudaRedundancyPolicy == CudaRedundancy::Blocks) {
+    ConfigCall->setArgOperand(0, scaleDimX(B, GridXY, 2));
+    return;
+  }
+
+  // Threads: double the threads if x*y*z*2 <= 1024, otherwise fall back to redundant blocks policy
+  Value *BlockX = B.CreateTrunc(BlockXY, B.getInt32Ty());
+  Value *BlockY = B.CreateTrunc(B.CreateLShr(BlockXY, 32), B.getInt32Ty());
+  Value *BlockZ = ConfigCall->getArgOperand(3);
+  Value *Threads = B.CreateMul(B.CreateMul(BlockX, BlockY), BlockZ);
+  Value *IsLowerThanMaxThreads = B.CreateICmpULE(B.CreateMul(Threads, B.getInt32(2)), B.getInt32(1024));
+  ConfigCall->setArgOperand(2, B.CreateSelect(IsLowerThanMaxThreads, scaleDimX(B, BlockXY, 2), BlockXY));
+  ConfigCall->setArgOperand(0, B.CreateSelect(IsLowerThanMaxThreads, GridXY, scaleDimX(B, GridXY, 2)));
+}
+
+
+
+/**
+ * @brief Applies RMT hardening when CUSPIS is not used. 
+ *
+ * Finds the @c __cudaPushCallConfiguration that configures @p StubCall and duplicates according
+ * to the following policies:
+ * - kernel: emits a second push + stub pair right after the original launch, so the kernel runs twice;
+ * - blocks: doubles the grid size;
+ * - threads: doubles the block size, or the grid size if a block exceeds 1024 threads.
+ *
+ * If @p StubCall is an invoke, the replica is placed at the start of its normal destination.
+ * 
+ * @param StubCall the call to the kernel @c __device_stub__ function
+ * @return 0, as the original call is kept
+ */
+int EDDI::applyRMT(CallBase *StubCall, BasicBlock &ErrBB) {
+  CallBase *ConfigCall = findLaunchConfiguration(StubCall);
+  if (!ConfigCall) {
+    errs() << "WARNING - no __cudaPushCallConfiguration found for: " << *StubCall << "\n";
+    return 0;
+  }
+
+#ifdef CHECK_AT_CALLS
+  addConsistencyChecks(*StubCall, ErrBB);   // a vs a_dup before the launch; device pointers are skipped
+#endif
+
+  // One launch with a bigger configuration for blocks and threads redundancy
+  if (CudaRedundancyPolicy == CudaRedundancy::Blocks ||
+      CudaRedundancyPolicy == CudaRedundancy::Threads) {
+    scaleLaunchConfiguration(ConfigCall);
+    DuplicatedInstructionMap.insert({StubCall, StubCall});
+    return 0;
+  }
+
+  // Two launches for kernel redundancy
+  std::vector<Value *> ConfigArgs, StubArgs;
+  for (Value *Arg : ConfigCall->args()) {
+    Value *ArgDup = getDuplicateValue(Arg, ConfigCall);
+    ConfigArgs.push_back(ArgDup ? ArgDup : Arg);
+  }
+  for (Value *Arg : StubCall->args()) {
+    Value *ArgDup = getDuplicateValue(Arg, StubCall);
+    StubArgs.push_back(ArgDup ? ArgDup : Arg);  
+  }
+
+  // Insert the replica right after the original launch. An invoke is a block
+  // terminator, so in that case insert at the start of its normal destination
+  IRBuilder<> B(StubCall);
+  if (!isa<InvokeInst>(StubCall) && StubCall->getNextNonDebugInstruction()) {
+    B.SetInsertPoint(StubCall->getNextNonDebugInstruction());
+  } else if (isa<InvokeInst>(StubCall) && cast<InvokeInst>(StubCall)->getNormalDest()) {
+    B.SetInsertPoint(&*cast<InvokeInst>(StubCall)->getNormalDest()->getFirstInsertionPt());
+  } else {
+    errs() << "Error: Can't set insert point! " << *StubCall << "\n";
+    abort();
+  }
+  
+  CallInst *ConfigCallDup = B.CreateCall(ConfigCall->getFunctionType(), ConfigCall->getCalledOperand(), ConfigArgs);
+  CallInst *StubCallDup = B.CreateCall(StubCall->getFunctionType(), StubCall->getCalledOperand(), StubArgs);
+
+  DuplicatedInstructionMap.insert({StubCall, StubCallDup});
+  DuplicatedInstructionMap.insert({StubCallDup, StubCall});
+  DuplicatedInstructionMap.insert({ConfigCallDup, ConfigCallDup});
+
+  return 0;
+}
+
+
+
 /**
  * Performs a duplication of the instruction I. Performing the following
  * operations depending on the class of I:
@@ -1680,7 +1889,8 @@ int EDDI::duplicateInstruction(Instruction &I, BasicBlock &ErrBB) {
     // order to tell the pass to duplicate the function call.
     Function *Callee = CInstr->getCalledFunction();
 
-    if (Callee != NULL && isCuspisFunction(*Callee)) {
+    // lambda to make sure the operands get duplicated although the instruction doesn't
+    auto ensureOpDup = [this](CallBase *CInstr, BasicBlock &ErrBB) {
       for (Value *V : CInstr->args()) {
         if (isa<Instruction>(V)) {
           Instruction *Op = cast<Instruction>(V);
@@ -1688,20 +1898,23 @@ int EDDI::duplicateInstruction(Instruction &I, BasicBlock &ErrBB) {
             duplicateInstruction(*Op, ErrBB);
         }
       }
+    };
 
-      // mark as already handled so EDDI does not duplicate it again
-      DuplicatedInstructionMap.insert(std::pair<Value *, Value *>(CInstr, CInstr));
-
-      if (Callee->getName().contains("cuspisMalloc"))
-        emitShadowPointer(CInstr);
-
-      if (Callee->getName().contains("cuspisMemcpyToDevice") && CInstr->arg_size() == 3)
-        return rewriteCuspisMemcpyToDevice(CInstr);
-
-      if (Callee->getName().contains("cuspisMemcpyToHost") && CInstr->arg_size() == 3)
-        return rewriteCuspisMemcpyToHost(CInstr);
-
-      return 0;
+    // if the source code that is being compiled includes the CUSPIS header, bridge
+    // CUSPIS' replication with ASPIS', otherwise apply a general redundancy policy 
+    if (Callee != NULL && CuspisIncluded && isCuspisFunction(*Callee)) {
+      ensureOpDup(CInstr, ErrBB);
+      return handleCuspisCall(CInstr, ErrBB);
+    }
+    else if (Callee != NULL && useNativeCudaRedundancy()) {
+      if (isDeviceStub(*Callee)) {
+        ensureOpDup(CInstr, ErrBB);
+        return applyRMT(CInstr, ErrBB);
+      }
+      if (Callee->getName() == "cudaMalloc") {
+        ensureOpDup(CInstr, ErrBB);
+        return overallocateCudamalloc(CInstr, ErrBB);
+      }
     }
 
     Callee = getFunctionFromDuplicate(Callee);
@@ -1710,9 +1923,15 @@ int EDDI::duplicateInstruction(Instruction &I, BasicBlock &ErrBB) {
       return 0;
     }
 
+    bool NativeCudaReplica = useNativeCudaRedundancy()           
+                             && 
+                             CInstr->getCalledFunction() != NULL 
+                             &&
+                             CInstr->getCalledFunction()->getName() == "cudaMemcpy";
+
     // check if the function call has to be duplicated
     if ((FuncAnnotations.find(Callee) != FuncAnnotations.end() && FuncAnnotations.find(Callee)->second.starts_with("to_duplicate")) ||
-        isToDuplicate(CInstr)) {
+        isToDuplicate(CInstr) || NativeCudaReplica) {
       // duplicate the instruction
       clonedInst = cloneInstr(*CInstr);
 
@@ -1912,12 +2131,11 @@ Type *getValueType(Value *Arg, Align *ArgAlign) {
 }
 
 /**
- * After a cuspisMalloc call, point the EDDI duplicate of the pointer slot at
- * replica 1 inside the over-allocation made by CUSPIS.
+ * After a cuspisMalloc or cudaMalloc call, point the EDDI duplicate of the pointer slot at
+ * replica 1 inside the over-allocation.
  */
-void EDDI::emitShadowPointer(CallBase *CInstr) {
+void EDDI::emitShadowPointer(CallBase *CInstr, Value *Size) {
   Value *Slot = CInstr->getArgOperand(0); // T **devPtr (i.e., address of pointer variable)
-  Value *Size = CInstr->getArgOperand(1); // size of the replica
 
   Value *SlotDup = getDuplicateValue(Slot, CInstr);
   if (!SlotDup) {
@@ -2105,8 +2323,9 @@ PreservedAnalyses EDDI::run(Module &Md, ModuleAnalysisManager &AM) {
   LLVM_DEBUG(dbgs() << "Creating _dup functions\n");
   for (Function *Fn : toHardenFunctions) {
     // Create dup functions only if the function is declared in this module
-    // and isn't just to be duplicated
-    if(!Fn->isDeclaration() && !isToDuplicateName(Fn->getName())) {
+    // and isn't just to be duplicated. Device stubs are skipped: the kernel is
+    // registered under the stub's address, so a _dup would replace that handle.
+    if(!Fn->isDeclaration() && !isToDuplicateName(Fn->getName()) && !isDeviceStub(*Fn)) {
       Function *newFn = duplicateFnArgs(*Fn, Md);
       DuplicatedFns.insert(newFn);
     }
