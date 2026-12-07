@@ -611,8 +611,11 @@ EDDI::cloneInstr(Instruction &I) {
   }
 
   // if the instruction is an alloca and alternate-memmap is disabled, place it
-  // at the end of the list of alloca instruction
-  if (AlternateMemMapEnabled == false && isa<AllocaInst>(I)) {
+  // at the end of the list of alloca instruction. If the alloca does not
+  // have a constant size, the clone stays right after the original, since a
+  // variable-length array size is computed further down in the block
+  if (AlternateMemMapEnabled == false && isa<AllocaInst>(I) &&
+      isa<Constant>(cast<AllocaInst>(I).getArraySize())) {
     IClone->insertBefore(&*I.getParent()->getFirstNonPHIOrDbgOrAlloca());
   } // else place it right after the instruction we are working on
   else {
