@@ -1926,11 +1926,16 @@ int EDDI::duplicateInstruction(Instruction &I, BasicBlock &ErrBB) {
       return 0;
     }
 
-    bool NativeCudaReplica = useNativeCudaRedundancy()           
-                             && 
-                             CInstr->getCalledFunction() != NULL 
-                             &&
+    bool IsCudaMemcpy = !CuspisIncluded && CInstr->getCalledFunction() != nullptr &&
                              CInstr->getCalledFunction()->getName() == "cudaMemcpy";
+    // do not clone cudaMemcpy if direction is cudaMemcpyHostToDevice
+    bool IsHostToDevice = false;
+    if (IsCudaMemcpy && isa<ConstantInt>(CInstr->getArgOperand(3)))
+      IsHostToDevice = cast<ConstantInt>(CInstr->getArgOperand(3))->getZExtValue() == 1;
+
+    bool DuplicateCudaMemcpy = IsCudaMemcpy
+                             &&
+                             (useNativeCudaRedundancy() || !IsHostToDevice);
 
     // check if the function call has to be duplicated
     if ((FuncAnnotations.find(Callee) != FuncAnnotations.end() && FuncAnnotations.find(Callee)->second.starts_with("to_duplicate")) ||
