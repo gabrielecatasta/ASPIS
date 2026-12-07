@@ -1927,7 +1927,7 @@ int EDDI::duplicateInstruction(Instruction &I, BasicBlock &ErrBB) {
     }
 
     bool IsCudaMemcpy = !CuspisIncluded && CInstr->getCalledFunction() != nullptr &&
-                             CInstr->getCalledFunction()->getName() == "cudaMemcpy";
+                        CInstr->getCalledFunction()->getName() == "cudaMemcpy";
     // do not clone cudaMemcpy if direction is cudaMemcpyHostToDevice
     bool IsHostToDevice = false;
     if (IsCudaMemcpy && isa<ConstantInt>(CInstr->getArgOperand(3)))
@@ -1939,7 +1939,7 @@ int EDDI::duplicateInstruction(Instruction &I, BasicBlock &ErrBB) {
 
     // check if the function call has to be duplicated
     if ((FuncAnnotations.find(Callee) != FuncAnnotations.end() && FuncAnnotations.find(Callee)->second.starts_with("to_duplicate")) ||
-        isToDuplicate(CInstr) || NativeCudaReplica) {
+        isToDuplicate(CInstr) || DuplicateCudaMemcpy) {
       // duplicate the instruction
       clonedInst = cloneInstr(*CInstr);
 
@@ -2360,8 +2360,9 @@ PreservedAnalyses EDDI::run(Module &Md, ModuleAnalysisManager &AM) {
     BasicBlock *ErrBB = BasicBlock::Create(Fn->getContext(), "ErrBB", Fn);
 
     LLVM_DEBUG(dbgs() << "function arguments");
-    // save the function arguments and their duplicates
-    for (int i = 0; i < Fn->arg_size(); i++) {
+    // save the function arguments and their duplicates. Avoid treating
+    // the entry point as a _dup, otherwise argv is counted as the duplicate of argc
+    for (int i = 0; Fn->getName() != entryPoint && i < Fn->arg_size(); i++) {
       Value *Arg, *ArgClone;
       if (!AlternateMemMapEnabled) {
         if (i >= Fn->arg_size() / 2) {
