@@ -43,7 +43,8 @@ static cl::opt<bool, true> CudaMode("cuda-mode", cl::desc("Enable CUDA-aware hos
 CudaRedundancy CudaRedundancyPolicy;
 static cl::opt<CudaRedundancy, true> CudaRedundancyOpt(
   "cuda-redundancy", cl::desc("Redundancy policy for CUDA programs that do not use CUSPIS"),
-  cl::values(clEnumValN(CudaRedundancy::Kernel, "kernel", "Launch each kernel NUM_REPLICAS times"),
+  cl::values(clEnumValN(CudaRedundancy::Instructions, "instructions", "Duplicate each instruction in the kernel body"),
+              clEnumValN(CudaRedundancy::Kernel, "kernel", "Launch each kernel NUM_REPLICAS times"),
               clEnumValN(CudaRedundancy::Blocks, "blocks", "Multiply the grid size"),
               clEnumValN(CudaRedundancy::Threads, "threads", "Multiply the block size"),
               clEnumValN(CudaRedundancy::None, "none", "No kernel-level redundancy")),

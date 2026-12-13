@@ -13,7 +13,7 @@
 using namespace llvm;
 using LinkageMap = std::unordered_map<std::string, std::vector<StringRef>>;
 
-enum class CudaRedundancy { None, Kernel, Blocks, Threads };
+enum class CudaRedundancy { None, Instructions, Kernel, Blocks, Threads };
 
 extern bool AlternateMemMapEnabled;
 extern std::string DuplicateSecName;

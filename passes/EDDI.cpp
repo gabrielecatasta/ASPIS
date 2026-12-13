@@ -2266,6 +2266,105 @@ int EDDI::rewriteCuspisMemcpyToHost(CallBase *CInstr) {
   return 1;
 }
 
+/**
+ * @brief Makes each hardened device stub launch the device-side kernel _dup.
+ *
+ * With the instructions policy, every __device_stub__<kernel> gets a _dup, and 
+ * EDDI hardens its body. After hardening, the stub_dup:
+ * - builds two lists of K pointers (K = number of kernel parameters): clang's 
+ *   original list and the one EDDI duplicated;
+ * - still launches with the original list only: cudaLaunchKernel has no body in
+ *   the module, so it has no _dup and stays a single call;
+ * - is registered as the handle of the original kernel (<kernel>), since duplicateOperands
+ *   replaced the stub with the stub_dup in every __cudaRegisterFunction.
+ *
+ * For each stub_dup, join the two lists into one of 2K pointers, launches with it,
+ * and registers stub_dup as the handle of <kernel>_dup.
+ * 
+ * Must run after the hardening loop, since the duplicate list exists only from then on.
+ *
+ * @param Md 
+ */
+void EDDI::fixDeviceStubDups(Module &Md) {
+  if (CudaMode && !CuspisIncluded && CudaRedundancyPolicy == CudaRedundancy::Instructions) {
+    Function *RegFn = Md.getFunction("__cudaRegisterFunction");
+    for (Function &StubDup: Md) {
+      // consider duplicates of device stubs only, being stubs whose name ends in "_dup"
+      if (StubDup.isDeclaration() || !isDeviceStub(StubDup) || !StubDup.getName().ends_with("_dup"))
+        continue;
+      
+      // stub_dup has a single unhardened launch and the handle of the launch is already stub_dup itself
+      CallBase *Launch = nullptr;
+      for (BasicBlock &BB : StubDup) {
+        for (Instruction &I: BB) {
+          if (isa<CallBase>(&I)) {
+            CallBase *CB = cast<CallBase>(&I);
+            if (CB->getCalledFunction() && CB->getCalledFunction()->getName() == "cudaLaunchKernel")
+              Launch = CB;
+          }
+        }
+      }
+
+      // retrieve the list of arguments passed to the kernel launch and their duplicates 
+      auto *OrigArgs = Launch ? dyn_cast<AllocaInst>(Launch->getArgOperand(5)) : nullptr;
+      auto *NumSlots = OrigArgs ? dyn_cast<ConstantInt>(OrigArgs->getArraySize()) : nullptr;
+      Value *DupArgs = OrigArgs ? getDuplicateValue(OrigArgs, Launch) : nullptr;
+      if (!NumSlots || !DupArgs) {
+        errs() << "WARNING - unexpected shape of " << StubDup.getName() << ", kernel _dup not launched.\n";
+        continue;
+      }
+
+      unsigned K = NumSlots->getZExtValue();
+      IRBuilder<> B(Launch);
+      Type *PtrTy = B.getPtrTy();
+      // allocate a list that will hold the original and duplicate copies of kernel arguments to
+      // pass to the kernel launch
+      IRBuilder<> BuildAlloca(&*StubDup.getEntryBlock().getFirstInsertionPt());
+      AllocaInst *AllArgs = BuildAlloca.CreateAlloca(PtrTy, BuildAlloca.getInt64(2 * K), "eddi.kernel.args");
+      for (unsigned k = 0; k < K; k++) {
+        // compute the address of the original/duplicate copy of kernel argument k to load their content
+        Value *OrigPtr = B.CreateGEP(PtrTy, OrigArgs, B.getInt64(k));
+        Value *DupPtr  = B.CreateGEP(PtrTy, DupArgs, B.getInt64(k));
+        Value *OrigArg = B.CreateLoad(PtrTy, OrigPtr);
+        Value *DupArg  = B.CreateLoad(PtrTy, DupPtr);
+
+        // place the arguments in the way <kernel>_dup expects them, according to the 
+        // selected memory layout
+        unsigned OrigPos = AlternateMemMapEnabled ? 2 * k     : K + k;
+        unsigned DupPos  = AlternateMemMapEnabled ? 2 * k + 1 : k;
+        Value *AllArgsOrigPtr = B.CreateGEP(PtrTy, AllArgs, B.getInt64(OrigPos));
+        Value *AllArgsDupPtr  = B.CreateGEP(PtrTy, AllArgs, B.getInt64(DupPos));
+        B.CreateStore(OrigArg, AllArgsOrigPtr);
+        B.CreateStore(DupArg, AllArgsDupPtr);
+      }
+      // a single launch of <kernel>_dup with both copies of the arguments
+      Launch->setArgOperand(5, AllArgs);
+
+      // Every registration of stub_dup still names the original kernel, so 
+      // rename it to "<kernel>_dup"
+      if (RegFn) {
+        GlobalVariable *NameDup = nullptr;
+        for (User *U : RegFn->users()) {
+          if (isa<CallBase>(U)) {
+            CallBase *CB = cast<CallBase>(U);
+            if (CB->getCalledFunction() == RegFn && CB->getArgOperand(1) == &StubDup) {
+              if (NameDup == nullptr) {
+                GlobalVariable *NameGV = cast<GlobalVariable>(CB->getArgOperand(2));
+                // read the kernel name as getFuncAnnotations does, but without the final '\0'
+                if (ConstantDataArray *A = dyn_cast<ConstantDataArray>(NameGV->getOperand(0)))
+                  NameDup = B.CreateGlobalString(A->getAsCString().str() + "_dup");
+              }
+              if (NameDup != nullptr) {
+                CB->setArgOperand(2, NameDup);
+                CB->setArgOperand(3, NameDup);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
 
 /**
  * @brief I have to duplicate all instructions except function calls and branches
@@ -2346,9 +2445,11 @@ PreservedAnalyses EDDI::run(Module &Md, ModuleAnalysisManager &AM) {
   LLVM_DEBUG(dbgs() << "Creating _dup functions\n");
   for (Function *Fn : toHardenFunctions) {
     // Create dup functions only if the function is declared in this module
-    // and isn't just to be duplicated. Device stubs are skipped: the kernel is
-    // registered under the stub's address, so a _dup would replace that handle.
-    if(!Fn->isDeclaration() && !isToDuplicateName(Fn->getName()) && !isDeviceStub(*Fn)) {
+    // and isn't just to be duplicated. Device stubs are skipped if the redundancy
+    // policy is not "instructions": the kernel is registered under the stub's address, 
+    // so a _dup would replace that handle.
+    if(!Fn->isDeclaration() && !isToDuplicateName(Fn->getName()) && 
+        (!isDeviceStub(*Fn) || CudaRedundancyPolicy == CudaRedundancy::Instructions)) {
       Function *newFn = duplicateFnArgs(*Fn, Md);
       DuplicatedFns.insert(newFn);
     }
@@ -2617,6 +2718,10 @@ PreservedAnalyses EDDI::run(Module &Md, ModuleAnalysisManager &AM) {
 
     I2rm->eraseFromParent();
   }
+
+  // Fix the CUDA device stub duplicate kernel launching and registration
+  LLVM_DEBUG(dbgs() << "Fixing CUDA device stub duplicates\n");
+  fixDeviceStubDups(Md);
 
   LLVM_DEBUG(dbgs() << "Fixing global ctors\n");
   fixGlobalCtors(Md);

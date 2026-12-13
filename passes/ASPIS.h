@@ -98,6 +98,7 @@ class EDDI : public PassInfoMixin<EDDI> {
         int handleCuspisCall(CallBase *CInstr, BasicBlock &ErrBB);
         int overallocateCudamalloc(CallBase *CInstr, BasicBlock &ErrBB);
         int applyRMT(CallBase *StubCall, BasicBlock &ErrBB);
+        void fixDeviceStubDups(Module &Md);
         int duplicateInstruction (Instruction &I, BasicBlock &ErrBB);
         bool isValueDuplicated(Instruction &V);
         Function *duplicateFnArgs(Function &Fn, Module &Md);
