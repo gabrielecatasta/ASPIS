@@ -169,13 +169,14 @@ parse_commands() {
         --coarse-grained    Enables coarse-grained duplication in EDDI
 
         --cuda-redundancy=<policy>
-                            RMT for .cu files that do not use CUSPIS (ignored otherwise).
+                            Different policies for .cu files that do not use CUSPIS (ignored otherwise).
                             <policy> is one of:
-                            none    (Default) No kernel redundancy.
-                            kernel  Launch every kernel twice.
-                            blocks  Launch twice as many blocks.
-                            threads Launch twice as many threads per block (twice as many
-                                    blocks if a block would exceed 1024 threads).
+                            none            (Default) No kernel redundancy.
+                            instructions    Duplicate every instruction in the kernel.
+                            kernel          Launch every kernel twice.
+                            blocks          Launch twice as many blocks.
+                            threads         Launch twice as many threads per block (twice as many
+                                            blocks if a block would exceed 1024 threads).
                             With blocks and threads, kernels must not guard their global
                             index (e.g., if (i < N)), otherwise the replica is never
                             written and the check fails.
@@ -368,8 +369,8 @@ EOF
 
     if [[ -n "$cuda_redundancy" ]]; then
         case "$cuda_redundancy" in
-            none|kernel|blocks|threads) ;;
-            *) echo "Invalid --cuda-redundancy value '$cuda_redundancy' (expected none|kernel|blocks|threads)"; exit 1 ;;
+            none|instructions|kernel|blocks|threads) ;;
+            *) echo "Invalid --cuda-redundancy value '$cuda_redundancy' (expected none|instructions|kernel|blocks|threads)"; exit 1 ;;
         esac 
         if [[ $cuda_mode == true ]]; then
             eddi_options="$eddi_options --cuda-redundancy=$cuda_redundancy"
