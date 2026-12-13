@@ -1233,9 +1233,11 @@ void EDDI::raiseParam(Function *Fn, unsigned ArgIdx, bool Contents) {
 void EDDI::safeDereferenceabilityAnalysis(Module &Md) {
   std::unordered_map<Value *, std::vector<LoadInst *>> LoadsFrom;
   std::unordered_map<Value *, std::vector<std::pair<CallBase *, unsigned>>> PassedTo;
+  std::unordered_map<Value *, std::vector<Value *>> StoredInto;
 
-  // Record for each memory object in the module the loads reading it (LoadsFrom) and
-  // the calls receiving a pointer to it (PassedTo)
+  // Record for each memory object in the module the loads reading it (LoadsFrom),
+  // the calls receiving a pointer to it (PassedTo), and the memory objects its 
+  // address is stored into (StoredInto)
   for (Function &Fn : Md) {
     if (Fn.isDeclaration())
       continue;
@@ -1244,6 +1246,11 @@ void EDDI::safeDereferenceabilityAnalysis(Module &Md) {
         if (isa<LoadInst>(&I)) {
           LoadInst *LI = cast<LoadInst>(&I);
           LoadsFrom[baseObject(LI->getPointerOperand())].push_back(LI);
+        }
+        else if (isa<StoreInst>(&I)) {
+          StoreInst *SI = cast<StoreInst>(&I);
+          if (SI->getValueOperand()->getType()->isPointerTy())
+            StoredInto[baseObject(SI->getValueOperand())].push_back(baseObject(SI->getPointerOperand()));
         }
         else if (isa<CallBase>(&I)) {
           CallBase *CB = cast<CallBase>(&I);
@@ -1291,6 +1298,14 @@ void EDDI::safeDereferenceabilityAnalysis(Module &Md) {
         raisePointsTo(LI, PtrKind::Device); 
       for (auto &[CB, ArgIdx] : PassedTo[Holder])
         raiseParam(CB->getCalledFunction(), ArgIdx, /*Contents=*/true);
+      // holder's address is stored into another object, so every load from that
+      // object yields holder's address, thus the loaded value is a holder too:
+      // covering the scenario in which there is a pointer to a memory object that 
+      // holds a pointer to a memory object that holds a device address (2-level-depth)
+      // TODO: consider covering N-level-depth (possible future work)
+      for (Value *Obj : StoredInto[Holder])
+        for (LoadInst *LI : LoadsFrom[Obj])
+          raiseContains(baseObject(LI), PtrKind::Device);
       // if Holder is an argument of a function we backpropagate the info to the caller
       if (isa<Argument>(Holder)) {
         Argument *Arg = cast<Argument>(Holder);
