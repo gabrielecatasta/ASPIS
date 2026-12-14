@@ -2017,6 +2017,22 @@ int EDDI::duplicateInstruction(Instruction &I, BasicBlock &ErrBB) {
       // we substitute the call instruction with a call to the function with duplicated arguments
       if (CInstr->getCalledFunction() == NULL || (Fn != NULL && Fn != CInstr->getCalledFunction())) {
         res = transformCallBaseInst(CInstr, B, ErrBB);
+      } 
+      // TODO: revise and refactor the following code to make the function cleaner
+      else if (CInstr->getCalledFunction()->getName() == "cudaLaunchKernel") {
+          // only reads through its pointers (args; the stream is a handle): nothing to sync
+      } else if (CInstr->getCalledFunction()->getName() == "__cudaPopCallConfiguration" ) {
+        // writes whole objects (dim3 = 12 bytes): sync each duplicate with its real size
+        const DataLayout &DL = CInstr->getModule()->getDataLayout();
+        for (Value *Arg : CInstr->args()) {
+          if (isa<AllocaInst>(Arg)) {
+            AllocaInst *AI = cast<AllocaInst>(AI);
+            if (Value *Dup = getDuplicateValue(AI, CInstr)) {
+              CallInst *Cpy = B.CreateMemCpy(Dup, AI->getAlign(), AI, AI->getAlign(),
+                                            DL.getTypeAllocSize(AI->getAllocatedType()));
+              DuplicatedInstructionMap.insert({Cpy, Cpy});            }
+          }
+        }
       } else {
         fixFuncValsPassedByReference(*CInstr, B);
       }
