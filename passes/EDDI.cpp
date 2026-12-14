@@ -1692,6 +1692,10 @@ static CallBase *findLaunchConfiguration(CallBase *StubCall) {
  * @return 0, as the original call is kept
  */
 int EDDI::overallocateCudamalloc(CallBase *CInstr, BasicBlock &ErrBB) {
+  // add consistency check to catch eventual size vs size_dup inconsistencies
+#ifdef CHECK_AT_CALLS
+  addConsistencyChecks(*CInstr, ErrBB);
+#endif
   Value *Size = CInstr->getArgOperand(1);
 
   IRBuilder<> B(CInstr);
@@ -1795,8 +1799,8 @@ int EDDI::applyRMT(CallBase *StubCall, BasicBlock &ErrBB) {
     abort();
   }
   
-  CallInst *ConfigCallDup = B.CreateCall(ConfigCall->getFunctionType(), ConfigCall->getCalledOperand(), ConfigArgs);
-  CallInst *StubCallDup = B.CreateCall(StubCall->getFunctionType(), StubCall->getCalledOperand(), StubArgs);
+  CallBase *ConfigCallDup = B.CreateCall(ConfigCall->getFunctionType(), ConfigCall->getCalledOperand(), ConfigArgs);
+  CallBase *StubCallDup = B.CreateCall(StubCall->getFunctionType(), StubCall->getCalledOperand(), StubArgs);
 
   DuplicatedInstructionMap.insert({StubCall, StubCallDup});
   DuplicatedInstructionMap.insert({StubCallDup, StubCall});
@@ -1918,14 +1922,14 @@ int EDDI::duplicateInstruction(Instruction &I, BasicBlock &ErrBB) {
       }
     };
 
-    // if the source code that is being compiled includes the CUSPIS header, bridge
+    // If the source code that is being compiled includes the CUSPIS header, bridge
     // CUSPIS' replication with ASPIS', otherwise apply a general redundancy policy 
     if (Callee != NULL && CuspisIncluded && isCuspisFunction(*Callee)) {
       ensureOpDup(CInstr, ErrBB);
       return handleCuspisCall(CInstr, ErrBB);
     }
     else if (Callee != NULL && useNativeCudaRedundancy()) {
-      if (isDeviceStub(*Callee)) {
+      if (isDeviceStub(*Callee) && CudaRedundancyPolicy != CudaRedundancy::Instructions) {
         ensureOpDup(CInstr, ErrBB);
         return applyRMT(CInstr, ErrBB);
       }
