@@ -52,6 +52,7 @@ using namespace llvm;
 using namespace tda;
 
 #define DEBUG_TYPE "eddi_verification"
+#define CUDA_NOT_HANDLED -1
 
 /**
  * - 0: EDDI (Add checks at every basic block)
@@ -1691,7 +1692,7 @@ static CallBase *findLaunchConfiguration(CallBase *StubCall) {
  * @param CInstr the call to the @c cudaMalloc
  * @return 0, as the original call is kept
  */
-int EDDI::overallocateCudamalloc(CallBase *CInstr, BasicBlock &ErrBB) {
+int EDDI::overallocateCudaMalloc(CallBase *CInstr, BasicBlock &ErrBB) {
   // add consistency check to catch eventual size vs size_dup inconsistencies
 #ifdef CHECK_AT_CALLS
   addConsistencyChecks(*CInstr, ErrBB);
@@ -1741,7 +1742,8 @@ static void scaleLaunchConfiguration(CallBase *ConfigCall) {
   ConfigCall->setArgOperand(0, B.CreateSelect(IsLowerThanMaxThreads, GridXY, scaleDimX(B, GridXY, 2)));
 }
 
-
+// TODO: revise applyRMT since there is no check for the duplicate pushconfig_dup like
+//       for the original one to prevent stub launch upon config push failure.
 
 /**
  * @brief Applies RMT hardening when CUSPIS is not used. 
@@ -1809,7 +1811,49 @@ int EDDI::applyRMT(CallBase *StubCall, BasicBlock &ErrBB) {
   return 0;
 }
 
+/**
+ * @brief 
+ * 
+ * @param CInstr 
+ * @param ErrBB 
+ * @return int 
+ */
+int EDDI::handleCudaCall(CallBase *CInstr, BasicBlock &ErrBB) {
+  Function *Callee = CInstr->getCalledFunction();
 
+  if (!Callee)
+    return CUDA_NOT_HANDLED;
+
+  // lambda to make sure the operands get duplicated although the instruction doesn't
+  auto ensureOpDup = [this](CallBase *CInstr, BasicBlock &ErrBB) {
+    for (Value *V : CInstr->args()) {
+      if (isa<Instruction>(V)) {
+        Instruction *Op = cast<Instruction>(V);
+        if (!isValueDuplicated(*Op))
+          duplicateInstruction(*Op, ErrBB);
+      }
+    }
+  };
+
+  // If the source code that is being compiled includes the CUSPIS header, bridge
+  // CUSPIS' replication with ASPIS', otherwise apply a general redundancy policy 
+  if (CuspisIncluded && isCuspisFunction(*Callee)) {
+    ensureOpDup(CInstr, ErrBB);
+    return handleCuspisCall(CInstr, ErrBB);
+  }
+  else if (useNativeCudaRedundancy()) {
+    if (isDeviceStub(*Callee) && CudaRedundancyPolicy != CudaRedundancy::Instructions) {
+      ensureOpDup(CInstr, ErrBB);
+      return applyRMT(CInstr, ErrBB);
+    }
+    if (Callee->getName() == "cudaMalloc") {
+      ensureOpDup(CInstr, ErrBB);
+      return overallocateCudaMalloc(CInstr, ErrBB);
+    }
+  }
+
+  return CUDA_NOT_HANDLED;
+}
 
 /**
  * Performs a duplication of the instruction I. Performing the following
@@ -1911,33 +1955,10 @@ int EDDI::duplicateInstruction(Instruction &I, BasicBlock &ErrBB) {
     // order to tell the pass to duplicate the function call.
     Function *Callee = CInstr->getCalledFunction();
 
-    // lambda to make sure the operands get duplicated although the instruction doesn't
-    auto ensureOpDup = [this](CallBase *CInstr, BasicBlock &ErrBB) {
-      for (Value *V : CInstr->args()) {
-        if (isa<Instruction>(V)) {
-          Instruction *Op = cast<Instruction>(V);
-          if (!isValueDuplicated(*Op))
-            duplicateInstruction(*Op, ErrBB);
-        }
-      }
-    };
-
-    // If the source code that is being compiled includes the CUSPIS header, bridge
-    // CUSPIS' replication with ASPIS', otherwise apply a general redundancy policy 
-    if (Callee != NULL && CuspisIncluded && isCuspisFunction(*Callee)) {
-      ensureOpDup(CInstr, ErrBB);
-      return handleCuspisCall(CInstr, ErrBB);
-    }
-    else if (Callee != NULL && useNativeCudaRedundancy()) {
-      if (isDeviceStub(*Callee) && CudaRedundancyPolicy != CudaRedundancy::Instructions) {
-        ensureOpDup(CInstr, ErrBB);
-        return applyRMT(CInstr, ErrBB);
-      }
-      if (Callee->getName() == "cudaMalloc") {
-        ensureOpDup(CInstr, ErrBB);
-        return overallocateCudamalloc(CInstr, ErrBB);
-      }
-    }
+    // special handling for CUDA calls
+    int CudaRes = handleCudaCall(CInstr, ErrBB);
+    if (CudaRes != CUDA_NOT_HANDLED)
+      return CudaRes;
 
     Callee = getFunctionFromDuplicate(Callee);
 
@@ -1945,20 +1966,9 @@ int EDDI::duplicateInstruction(Instruction &I, BasicBlock &ErrBB) {
       return 0;
     }
 
-    bool IsCudaMemcpy = !CuspisIncluded && CInstr->getCalledFunction() != nullptr &&
-                        CInstr->getCalledFunction()->getName() == "cudaMemcpy";
-    // do not clone cudaMemcpy if direction is cudaMemcpyHostToDevice
-    bool IsHostToDevice = false;
-    if (IsCudaMemcpy && isa<ConstantInt>(CInstr->getArgOperand(3)))
-      IsHostToDevice = cast<ConstantInt>(CInstr->getArgOperand(3))->getZExtValue() == 1;
-
-    bool DuplicateCudaMemcpy = IsCudaMemcpy
-                             &&
-                             (useNativeCudaRedundancy() || !IsHostToDevice);
-
     // check if the function call has to be duplicated
     if ((FuncAnnotations.find(Callee) != FuncAnnotations.end() && FuncAnnotations.find(Callee)->second.starts_with("to_duplicate")) ||
-        isToDuplicate(CInstr) || DuplicateCudaMemcpy) {
+        isToDuplicate(CInstr) || isToDuplicateCudaMemcpy(CInstr, CuspisIncluded, useNativeCudaRedundancy())) {
       // duplicate the instruction
       clonedInst = cloneInstr(*CInstr);
 
@@ -2026,7 +2036,7 @@ int EDDI::duplicateInstruction(Instruction &I, BasicBlock &ErrBB) {
         const DataLayout &DL = CInstr->getModule()->getDataLayout();
         for (Value *Arg : CInstr->args()) {
           if (isa<AllocaInst>(Arg)) {
-            AllocaInst *AI = cast<AllocaInst>(AI);
+            AllocaInst *AI = cast<AllocaInst>(Arg);
             if (Value *Dup = getDuplicateValue(AI, CInstr)) {
               CallInst *Cpy = B.CreateMemCpy(Dup, AI->getAlign(), AI, AI->getAlign(),
                                             DL.getTypeAllocSize(AI->getAllocatedType()));

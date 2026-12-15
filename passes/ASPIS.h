@@ -96,9 +96,10 @@ class EDDI : public PassInfoMixin<EDDI> {
         void duplicateGlobals (Module &Md);
         bool isAllocaForExceptionHandling(AllocaInst &I);
         int handleCuspisCall(CallBase *CInstr, BasicBlock &ErrBB);
-        int overallocateCudamalloc(CallBase *CInstr, BasicBlock &ErrBB);
+        int overallocateCudaMalloc(CallBase *CInstr, BasicBlock &ErrBB);
         int applyRMT(CallBase *StubCall, BasicBlock &ErrBB);
         void fixDeviceStubDups(Module &Md);
+        int handleCudaCall(CallBase *CInstr, BasicBlock &ErrBB);
         int duplicateInstruction (Instruction &I, BasicBlock &ErrBB);
         bool isValueDuplicated(Instruction &V);
         Function *duplicateFnArgs(Function &Fn, Module &Md);

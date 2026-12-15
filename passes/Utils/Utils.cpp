@@ -307,6 +307,21 @@ bool isToDuplicate(CallBase *CInstr) {
   return false;
 }
 
+// TODO: check scenario in which memcpy direction is stored in variable
+bool isToDuplicateCudaMemcpy(CallBase *CInstr, bool CuspisIncluded, bool UsesNativeCudaRedundancy) {
+  bool IsCudaMemcpy = !CuspisIncluded && CInstr->getCalledFunction() != nullptr &&
+                      CInstr->getCalledFunction()->getName() == "cudaMemcpy";
+  // do not clone cudaMemcpy if direction is cudaMemcpyHostToDevice
+  bool IsHostToDevice = false;
+  if (IsCudaMemcpy && isa<ConstantInt>(CInstr->getArgOperand(3)))
+    IsHostToDevice = cast<ConstantInt>(CInstr->getArgOperand(3))->getZExtValue() == 1;
+  bool DuplicateCudaMemcpy = IsCudaMemcpy
+                           &&
+                           (UsesNativeCudaRedundancy || !IsHostToDevice);
+
+  return DuplicateCudaMemcpy;
+}
+
 bool isToDuplicateName(StringRef FnMangledName) {
   if(FnMangledName.ends_with("_ret")) {
     FnMangledName = FnMangledName.substr(0, FnMangledName.size() - 4);

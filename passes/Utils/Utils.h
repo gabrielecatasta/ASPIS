@@ -64,6 +64,7 @@ void printLinkageMap(const LinkageMap &linkageMap);
 StringRef getLinkageName(const LinkageMap &linkageMap, const std::string &functionName);
 bool isToDuplicateName(StringRef FnMangledName);
 bool isToDuplicate(CallBase *CInstr);
+bool isToDuplicateCudaMemcpy(CallBase *CInstr, bool CuspisIncluded, bool UsesNativeCudaRedundancy);
 bool isToExcludeName(StringRef FnMangledName);
 
 void createFtFuncs(Module &Md);
